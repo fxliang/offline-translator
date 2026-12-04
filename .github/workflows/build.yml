@@ -54,19 +54,124 @@ jobs:
           cache: true
           github_token: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Prepare native build cache
+        id: native-cache
+        shell: python
+        env:
+          VULKAN_ENABLED: ${{ matrix.vulkan }}
+          NATIVE_BUILD_INPUTS: ${{ hashFiles('**/*.gradle.kts', 'gradle.properties', 'gradle/**', 'llama/src/main/cpp/**', '.github/workflows/build.yml') }}
+        run: |
+          import hashlib
+          import os
+          import subprocess
+          from pathlib import Path
+
+          source = Path("third_party/llama.cpp")
+          def git(*args):
+              return subprocess.check_output(["git", "-C", str(source), *args])
+
+          commit = git("rev-parse", "HEAD").decode().strip()
+          timestamp = int(git("show", "-s", "--format=%ct", "HEAD"))
+          # Fresh checkout mtimes would otherwise make Ninja rebuild cached shaders.
+          for name in git("ls-files", "-z").split(b"\0"):
+              if name:
+                  path = source / os.fsdecode(name)
+                  if path.is_file():
+                      os.utime(path, (timestamp, timestamp))
+
+          inputs = [os.environ.get(name, "") for name in (
+              "RUNNER_OS", "RUNNER_ARCH", "ImageOS", "ImageVersion",
+              "GITHUB_WORKSPACE", "ANDROID_HOME", "JAVA_HOME", "VULKAN_SDK",
+              "VULKAN_ENABLED", "NATIVE_BUILD_INPUTS",
+          )]
+          fingerprint = hashlib.sha256("\0".join([commit, *inputs]).encode()).hexdigest()
+          key = f"android-native-v1-{os.environ['RUNNER_OS']}-{os.environ['RUNNER_ARCH']}-vulkan-{os.environ['VULKAN_ENABLED']}-{fingerprint}"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"key={key}\n")
+
+      - name: Cache native build outputs
+        uses: actions/cache@v5
+        with:
+          path: |
+            llama/.cxx
+            llama/build/intermediates/cxx
+          key: ${{ steps.native-cache.outputs.key }}
+
+      - name: Configure release signing
+        if: github.event_name != 'pull_request'
+        shell: python
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          import base64
+          import os
+          from pathlib import Path
+
+          secret_names = (
+              "ANDROID_KEYSTORE_BASE64",
+              "ANDROID_KEYSTORE_PASSWORD",
+              "ANDROID_KEY_ALIAS",
+              "ANDROID_KEY_PASSWORD",
+          )
+          if not any(os.environ.get(name) for name in secret_names):
+              print("Release signing secrets are not configured; building an unsigned APK.")
+              raise SystemExit(0)
+          missing = [name for name in secret_names if not os.environ.get(name)]
+          if missing:
+              raise SystemExit("Missing release signing secrets: " + ", ".join(missing))
+
+          keystore = Path(os.environ["RUNNER_TEMP"]) / "offline-translator-release.jks"
+          keystore.write_bytes(base64.b64decode(
+              "".join(os.environ["ANDROID_KEYSTORE_BASE64"].split()), validate=True
+          ))
+          keystore.chmod(0o600)
+
+          def escape_property(value):
+              encoded = value.encode("utf-16-be")
+              return "".join(
+                  f"\\u{encoded[i]:02x}{encoded[i + 1]:02x}"
+                  for i in range(0, len(encoded), 2)
+              )
+
+          properties = {
+              "storeFile": keystore.as_posix(),
+              "storePassword": os.environ["ANDROID_KEYSTORE_PASSWORD"],
+              "keyAlias": os.environ["ANDROID_KEY_ALIAS"],
+              "keyPassword": os.environ["ANDROID_KEY_PASSWORD"],
+          }
+          properties_file = Path("keystore.properties")
+          properties_file.write_text(
+              "".join(f"{key}={escape_property(value)}\n" for key, value in properties.items()),
+              encoding="ascii",
+          )
+          properties_file.chmod(0o600)
+
       - name: Build and lint on Linux or macOS
         if: runner.os != 'Windows'
         shell: bash
-        run: ./gradlew --no-daemon :app:assembleDebug :app:lintDebug -PenableVulkan=${{ matrix.vulkan }}
+        run: ./gradlew --no-daemon --build-cache :app:assembleRelease :app:lintRelease -PenableVulkan=${{ matrix.vulkan }}
 
       - name: Build and lint on Windows
         if: runner.os == 'Windows'
         shell: pwsh
-        run: .\gradlew.bat --no-daemon :app:assembleDebug :app:lintDebug "-PenableVulkan=${{ matrix.vulkan }}"
+        run: .\gradlew.bat --no-daemon --build-cache :app:assembleRelease :app:lintRelease "-PenableVulkan=${{ matrix.vulkan }}"
 
-      - name: Upload debug APK
+      - name: Upload release APK
         uses: actions/upload-artifact@v7
         with:
           name: android-arm64-v8a-${{ matrix.os }}-vulkan-${{ matrix.vulkan }}
-          path: app/build/outputs/apk/debug/*.apk
+          path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
+
+      - name: Clean up release signing files
+        if: always()
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+
+          Path("keystore.properties").unlink(missing_ok=True)
+          (Path(os.environ["RUNNER_TEMP"]) / "offline-translator-release.jks").unlink(missing_ok=True)
