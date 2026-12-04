@@ -30,14 +30,47 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
       - name: Install Android SDK packages
-        run: sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.0.12077973" "cmake;3.31.6"
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          sdkmanager="$(command -v sdkmanager || true)"
+          if [ -z "$sdkmanager" ]; then
+            for root in "$ANDROID_SDK_ROOT" "$ANDROID_HOME"; do
+              if [ -n "$root" ] && [ -x "$root/cmdline-tools/latest/bin/sdkmanager" ]; then
+                sdkmanager="$root/cmdline-tools/latest/bin/sdkmanager"
+                break
+              fi
+            done
+          fi
+          if [ -z "$sdkmanager" ]; then
+            echo "sdkmanager not found" >&2
+            exit 1
+          fi
+          yes | "$sdkmanager" --licenses >/dev/null || true
+          "$sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;27.0.12077973" "cmake;3.31.6"
+
+      - name: Install Android SDK packages
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $sdkmanager = (Get-Command sdkmanager -ErrorAction SilentlyContinue).Source
+          if (-not $sdkmanager) {
+            foreach ($root in @($env:ANDROID_SDK_ROOT, $env:ANDROID_HOME)) {
+              if ($root) {
+                $candidate = Join-Path $root 'cmdline-tools/latest/bin/sdkmanager.bat'
+                if (Test-Path $candidate) { $sdkmanager = $candidate; break }
+              }
+            }
+          }
+          if (-not $sdkmanager) { Write-Error 'sdkmanager not found'; exit 1 }
+          ('y' * 20) | & $sdkmanager --licenses | Out-Null
+          if ($LASTEXITCODE -ne 0) { Write-Warning 'sdkmanager --licenses returned a non-zero exit code' }
+          & $sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;27.0.12077973' 'cmake;3.31.6'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Initialize Windows MSVC environment
         if: runner.os == 'Windows' && matrix.vulkan
