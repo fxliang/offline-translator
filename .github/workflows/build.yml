@@ -1,0 +1,71 @@
+name: Android Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.os }} / Vulkan ${{ matrix.vulkan }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        vulkan: [true, false]
+    steps:
+      - name: Check out source and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install Android SDK packages
+        run: sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.0.12077973" "cmake;3.31.6"
+
+      - name: Initialize Windows MSVC environment
+        if: runner.os == 'Windows' && matrix.vulkan
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Vulkan SDK
+        if: matrix.vulkan
+        uses: jakoch/install-vulkan-sdk-action@v1.8.1
+        with:
+          vulkan_version: '1.4.350.0'
+          install_runtime: false
+          cache: true
+
+      - name: Build and lint on Linux or macOS
+        if: runner.os != 'Windows'
+        shell: bash
+        run: ./gradlew --no-daemon :app:assembleDebug :app:lintDebug -PenableVulkan=${{ matrix.vulkan }}
+
+      - name: Build and lint on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\gradlew.bat --no-daemon :app:assembleDebug :app:lintDebug "-PenableVulkan=${{ matrix.vulkan }}"
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-arm64-v8a-${{ matrix.os }}-vulkan-${{ matrix.vulkan }}
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
