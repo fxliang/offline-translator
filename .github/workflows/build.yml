@@ -98,6 +98,7 @@ jobs:
           key: ${{ steps.native-cache.outputs.key }}
 
       - name: Configure release signing
+        id: signing
         if: github.event_name != 'pull_request'
         shell: python
         env:
@@ -117,7 +118,11 @@ jobs:
               "ANDROID_KEY_PASSWORD",
           )
           if not any(os.environ.get(name) for name in secret_names):
-              print("Release signing secrets are not configured; building an unsigned APK.")
+              message = "Release signing secrets are not configured; building an unsigned APK."
+              print(message)
+              print(f"::warning title=Release signing skipped::{message}")
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                  output.write("signing=skipped\n")
               raise SystemExit(0)
           missing = [name for name in secret_names if not os.environ.get(name)]
           if missing:
@@ -148,6 +153,9 @@ jobs:
               encoding="ascii",
           )
           properties_file.chmod(0o600)
+          print(f"::notice title=Release signing configured::Signing with {keystore.name} and alias {os.environ['ANDROID_KEY_ALIAS']}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write("signing=configured\n")
 
       - name: Build and lint on Linux or macOS
         if: runner.os != 'Windows'
@@ -165,6 +173,55 @@ jobs:
           name: android-arm64-v8a-${{ matrix.os }}-vulkan-${{ matrix.vulkan }}
           path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
+
+      - name: Verify APK signing
+        if: always() && github.event_name != 'pull_request'
+        shell: python
+        env:
+          SIGNING: ${{ steps.signing.outputs.signing }}
+        run: |
+          import os
+          import subprocess
+          from pathlib import Path
+
+          apks = sorted(Path("app/build/outputs/apk/release").glob("*.apk"))
+          if not apks:
+              print("No release APK found; skipping signing verification.")
+              raise SystemExit(0)
+
+          sdk = Path(os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or "")
+          name = "apksigner.bat" if os.name == "nt" else "apksigner"
+          candidates = sorted(sdk.glob(f"build-tools/*/{name}"), reverse=True)
+          if not candidates:
+              print(f"::warning title=Signing not verified::Could not find {name} under {sdk}")
+              raise SystemExit(0)
+          apksigner = candidates[0]
+
+          unsigned = []
+          for apk in apks:
+              command = [str(apksigner), "verify", "--print-certs", str(apk)]
+              if os.name == "nt":
+                  command = ["cmd", "/c", *command]
+              result = subprocess.run(command, capture_output=True, text=True)
+              if result.returncode == 0:
+                  subject = next(
+                      (line.split(": ", 1)[1] for line in result.stdout.splitlines()
+                       if line.startswith("Signer #1 certificate DN:")),
+                      "unknown signer",
+                  )
+                  print(f"::notice title=Signed APK::{apk.name}: {subject}")
+              else:
+                  unsigned.append(apk.name)
+                  print(f"::warning title=Unsigned APK::{apk.name} has no valid signature")
+
+          signing = os.environ.get("SIGNING", "")
+          if unsigned and signing == "configured":
+              raise SystemExit("Release signing was configured but these APKs are unsigned: " + ", ".join(unsigned))
+          if unsigned:
+              print("Signing secrets are not configured; unsigned APK output is expected.")
+          elif os.environ.get("GITHUB_STEP_SUMMARY"):
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                  summary.write("### APK signing\n\nAll release APKs are signed and verified.\n")
 
       - name: Clean up release signing files
         if: always()

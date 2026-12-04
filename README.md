@@ -155,38 +155,29 @@ The backend switches are Gradle properties:
 
 ### Continuous integration
 
-The [build workflow](.github/workflows/build.yml) builds and lints release APKs in a six-job matrix: Linux, macOS, and Windows, each with Vulkan enabled and disabled. KleidiAI stays enabled in every job. Vulkan jobs use [jakoch/install-vulkan-sdk-action](https://github.com/jakoch/install-vulkan-sdk-action) to install the pinned SDK and export `VULKAN_SDK`; Windows also initializes MSVC. CI uses JDK 21 and the Android tool versions above, and uploads each successful job's release APK with the host and Vulkan setting in the artifact name. CI does not run device tests or deploy the app.
+The [build workflow](.github/workflows/build.yml) builds and lints release APKs in a six-job matrix: Linux, macOS, and Windows, each with Vulkan enabled and disabled. KleidiAI stays enabled in every job. Vulkan jobs use [jakoch/install-vulkan-sdk-action](https://github.com/jakoch/install-vulkan-sdk-action) to install the pinned SDK and export `VULKAN_SDK`; Windows also initializes MSVC. CI uses JDK 21 and the Android tool versions above, uploads each job's release APK, and does not run device tests or deploy.
 
-#### Build caches
-
-The Vulkan SDK installation is already cached by the SDK action for each host and SDK version. CI also caches `llama/.cxx` and `llama/build/intermediates/cxx`, including the host shader generator, generated Vulkan shaders, native object files, and native libraries. The cache key includes the runner OS and architecture, runner image version, workspace and tool installation paths, Vulkan setting, llama.cpp commit, and hashes of the Gradle and native build configuration and project C++ sources. Native caches are restored only for matching inputs; changes to these inputs start a fresh native build.
-
-CI sets tracked llama.cpp source timestamps to the pinned submodule commit's timestamp before restoring the cache, so a fresh checkout does not cause Ninja to regenerate unchanged Vulkan shaders. Gradle's build cache is also enabled and persisted by `setup-gradle` for cacheable Gradle tasks. The first build for each cache key populates the cache; subsequent builds can reuse it, including after changes limited to the app's Kotlin code or resources. Actual time savings depend on the cache hit and restore time.
+CI caches the Vulkan SDK installation, the native build outputs in `llama/.cxx` and `llama/build/intermediates/cxx`, and the Gradle build cache. Native caches are keyed by the runner image, tool paths, Vulkan setting, llama.cpp commit, and build-configuration hashes, so they only restore for matching inputs.
 
 #### Release signing with GitHub Actions secrets
 
-Add these repository secrets under **Settings → Secrets and variables → Actions → New repository secret**:
+Add these repository secrets under **Settings → Secrets and variables → Actions**:
 
 | Secret | Value |
 | --- | --- |
-| `ANDROID_KEYSTORE_BASE64` | Base64-encoded contents of your release keystore file. |
+| `ANDROID_KEYSTORE_BASE64` | Base64-encoded release keystore file. |
 | `ANDROID_KEYSTORE_PASSWORD` | Keystore password. |
-| `ANDROID_KEY_ALIAS` | Alias of the signing key inside the keystore. |
-| `ANDROID_KEY_PASSWORD` | Password of that key; use the keystore password if they are the same. |
+| `ANDROID_KEY_ALIAS` | Signing key alias. |
+| `ANDROID_KEY_PASSWORD` | Key password (same as keystore password if identical). |
 
-Use the same release keystore and alias for future app updates. If you need a new key, create one with the JDK's `keytool` (the command prompts for passwords and certificate details):
+To create and encode a key, copy the command output into `ANDROID_KEYSTORE_BASE64`:
 
 ```bash
 keytool -genkeypair -keystore release.jks -alias release -keyalg RSA -keysize 4096 -validity 10000
+python3 -c "import base64, pathlib; print(base64.b64encode(pathlib.Path('release.jks').read_bytes()).decode('ascii'))"
 ```
 
-Encode the keystore with Python 3, using `python3` instead of `python` if needed on your host, and copy the output into `ANDROID_KEYSTORE_BASE64`:
-
-```bash
-python -c "import base64, pathlib; print(base64.b64encode(pathlib.Path('release.jks').read_bytes()).decode('ascii'))"
-```
-
-On pushes and manual workflow runs, CI restores the keystore in the runner's temporary directory and creates `keystore.properties` for Gradle. With all four secrets configured, the uploaded release APKs are signed and can be installed directly. If all four secrets are absent, CI builds unsigned APKs; a partial signing configuration fails the job with the missing secret names. Pull request builds always produce unsigned APKs and skip the signing secrets. CI removes the temporary keystore and properties file even if the build fails.
+With all four secrets set, push and manual runs produce signed APKs; missing secrets produce unsigned APKs and a warning. Pull request builds are always unsigned. CI verifies signatures with `apksigner` after building and fails if signing was configured but the APK is unsigned.
 
 ## Models
 
