@@ -52,6 +52,7 @@ jobs:
           vulkan_version: '1.4.350.0'
           install_runtime: false
           cache: true
+          github_token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and lint on Linux or macOS
         if: runner.os != 'Windows'
